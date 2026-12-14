@@ -1,5 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 
+// =====================================================================
+//  ping server: plain HTTP only (no WebSockets, nothing long-lived).
+//  Every request works as a POST (JSON text body) OR a GET (?j=<json>).
+// =====================================================================
+
 // ---------- helpers ----------
 const NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} _.\-]{1,19}$/u;
 const ROOM_RE = /^[A-Za-z0-9_\-]{3,32}$/;
@@ -10,13 +15,17 @@ const CORS = {
   "Access-Control-Max-Age": "86400",
 };
 const json = (o, status = 200) =>
-  new Response(JSON.stringify(o), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+  new Response(JSON.stringify(o), {
+    status,
+    headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
 
 const enc = new TextEncoder();
 const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
 const sha256 = async (s) => toHex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
 const rand = (n) => toHex(crypto.getRandomValues(new Uint8Array(n)));
+const pad = (n) => String(n).padStart(10, "0");
 function safeEq(a, b) {
   if (a.length !== b.length) return false;
   let r = 0;
@@ -32,20 +41,33 @@ async function hashPw(pw, saltHex) {
   );
   return toHex(bits);
 }
-async function readJson(req) {
-  try { return JSON.parse(await req.text()) || {}; } catch (e) { return {}; }
+// parameters come from a POST body, or from ?j=<json> on a GET
+async function readParams(req, url) {
+  try {
+    if (req.method === "GET") return JSON.parse(url.searchParams.get("j") || "{}") || {};
+    return JSON.parse(await req.text()) || {};
+  } catch (e) {
+    return {};
+  }
 }
 const accounts = (env) => env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main"));
 const roomStub = (env, room) => env.ROOM.get(env.ROOM.idFromName(room.toLowerCase()));
 
-// A websocket that immediately sends {t:'err'} and closes (the client understands these)
-function wsErr(code) {
-  const [client, server] = Object.values(new WebSocketPair());
-  server.accept();
-  server.send(JSON.stringify({ t: "err", e: code }));
-  server.close(1000, "err");
-  return new Response(null, { status: 101, webSocket: client });
+// remember verified tokens for a minute so each poll is one hop, not two
+const tokCache = new Map();
+async function whoIs(env, tok) {
+  if (!tok || typeof tok !== "string") return null;
+  const hit = tokCache.get(tok);
+  if (hit && hit.exp > Date.now()) return hit.name;
+  const r = await (await accounts(env).fetch("https://do/verify", { method: "POST", body: JSON.stringify({ tok }) })).json();
+  if (!r.ok) { tokCache.delete(tok); return null; }
+  if (tokCache.size > 500) tokCache.clear();
+  tokCache.set(tok, { name: r.name, exp: Date.now() + 60000 });
+  return r.name;
 }
+
+const ROOM_OPS = new Set(["poll", "send", "report", "leave"]);
+const errReply = (e) => json({ ok: true, seq: 0, m: [{ t: "err", e }] });
 
 // ---------- worker entry ----------
 export default {
@@ -53,29 +75,30 @@ export default {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
-    // WebSocket: /ws/<room>?tok=...&pw=...
-    if (url.pathname.startsWith("/ws/")) {
-      if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected websocket", { status: 426 });
-      let room = "";
-      try { room = decodeURIComponent(url.pathname.slice(4)); } catch (e) {}
-      if (!ROOM_RE.test(room)) return wsErr("bad-server");
-      const tok = url.searchParams.get("tok") || "";
-      const pw = (url.searchParams.get("pw") || "").slice(0, 60);
-      const r = await (await accounts(env).fetch("https://do/verify", { method: "POST", body: JSON.stringify({ tok }) })).json();
-      if (!r.ok) return wsErr("auth");
-      const h = new Headers(req.headers);
-      h.set("X-Ping-Name", r.name);
-      h.set("X-Ping-Pw", pw);
-      h.set("X-Ping-Room", room);
-      return roomStub(env, room).fetch(new Request(req, { headers: h }));
-    }
-
-    if (req.method === "POST" && url.pathname.startsWith("/api/")) {
+    if ((req.method === "POST" || req.method === "GET") && url.pathname.startsWith("/api/")) {
       const op = url.pathname.slice(5);
-      const body = await readJson(req);
+      const body = await readParams(req, url);
 
       if (op === "signup" || op === "login" || op === "logout") {
+        if (op === "logout" && body.tok) tokCache.delete(String(body.tok));
         const res = await accounts(env).fetch("https://do/" + op, { method: "POST", body: JSON.stringify(body) });
+        return json(await res.json());
+      }
+
+      if (ROOM_OPS.has(op)) {
+        const room = String(body.room || "");
+        if (!ROOM_RE.test(room)) return errReply("bad-server");
+        const name = await whoIs(env, body.tok);
+        if (!name) return errReply("auth");
+        const res = await roomStub(env, room).fetch("https://do/" + op, {
+          method: "POST",
+          body: JSON.stringify({
+            name, room,
+            pw: String(body.pw || "").slice(0, 60),
+            since: body.since, ty: body.ty,
+            x: body.x, id: body.id,
+          }),
+        });
         return json(await res.json());
       }
 
@@ -89,7 +112,7 @@ export default {
       }
     }
 
-    return new Response("ping server is running", { headers: CORS });
+    return new Response("ping server is running", { headers: { ...CORS, "Cache-Control": "no-store" } });
   },
 };
 
@@ -173,38 +196,65 @@ export class Accounts extends DurableObject {
   }
 }
 
+
 // ---------- one instance per chat room ----------
+// Every happening in a room (message, delete, join, leave, wipe) becomes a numbered
+// event. A client just asks "give me everything after number N" every second or two.
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.last = new Map();
-    // lets the room sleep (and cost nothing) between the client's 25s pings
-    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'));
+    this.pres = new Map();   // who is here right now (lowercase name -> {name, seen})
+    this.typing = new Map(); // who is typing (lowercase name -> {name, ts})
+    this.last = new Map();   // last send time per user (slow-down)
   }
 
-  users(except) {
-    const s = new Map();
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws === except || ws.readyState !== 1) continue;
-      const a = ws.deserializeAttachment();
-      if (a && !a.gone) s.set(a.name.toLowerCase(), a.name);
-    }
-    return [...s.values()];
-  }
-
-  broadcast(obj, except) {
-    const data = JSON.stringify(obj);
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws === except || ws.readyState !== 1) continue;
-      const a = ws.deserializeAttachment();
-      if (a && a.gone) continue;
-      try { ws.send(data); } catch (e) {}
-    }
-  }
+  userList() { return [...this.pres.values()].map((p) => p.name); }
 
   async isBanned(name) {
     const banned = (await this.ctx.storage.get("banned")) || [];
     return banned.some((n) => n.toLowerCase() === name.toLowerCase());
+  }
+
+  // password + ban check. Returns { e } on failure or { cfg } on success.
+  async gate(b) {
+    const st = this.ctx.storage;
+    let cfg = await st.get("cfg");
+    if (!cfg) {
+      cfg = { ph: b.pw ? await sha256(b.room.toLowerCase() + ":" + b.pw) : "" };
+      await st.put("cfg", cfg);
+    }
+    if (cfg.ph && (await sha256(b.room.toLowerCase() + ":" + b.pw)) !== cfg.ph) return { e: "wrong-password" };
+    if (await this.isBanned(b.name)) return { e: "banned" };
+    return { cfg };
+  }
+
+  async emit(ev) {
+    const st = this.ctx.storage;
+    const seq = ((await st.get("seq")) || 0) + 1;
+    await st.put("seq", seq);
+    await st.put("e:" + pad(seq), { ...ev, s: seq });
+    if (seq % 50 === 0) {
+      const cut = seq - 300;
+      const keys = [...(await st.list({ prefix: "e:", limit: 300 })).keys()].filter((k) => parseInt(k.slice(2), 10) <= cut);
+      for (let i = 0; i < keys.length; i += 100) await st.delete(keys.slice(i, i + 100));
+      if (keys.length) await st.put("ebase", cut + 1);
+    }
+    return seq;
+  }
+
+  // mark someone as present; announce arrivals and anyone who went quiet
+  async touch(name) {
+    const now = Date.now(), key = name.toLowerCase();
+    for (const [k, p] of [...this.pres]) {
+      if (k !== key && now - p.seen > 25000) {
+        this.pres.delete(k);
+        this.typing.delete(k);
+        await this.emit({ t: "leave", n: p.name, u: this.userList() });
+      }
+    }
+    const had = this.pres.has(key);
+    this.pres.set(key, { name, seen: now });
+    if (!had) await this.emit({ t: "join", n: name, u: this.userList() });
   }
 
   async findMsg(id) {
@@ -214,109 +264,93 @@ export class Room extends DurableObject {
   }
 
   async fetch(req) {
-    const url = new URL(req.url);
-    if (url.pathname === "/mod") return this.mod(req);
-
-    const name = req.headers.get("X-Ping-Name") || "";
-    const pw = req.headers.get("X-Ping-Pw") || "";
-    const room = req.headers.get("X-Ping-Room") || "";
-    if (!name || !room) return new Response("bad request", { status: 400 });
-
-    const [client, server] = Object.values(new WebSocketPair());
-    const fail = (e) => {
-      server.accept();
-      server.send(JSON.stringify({ t: "err", e }));
-      server.close(1000, "err");
-      return new Response(null, { status: 101, webSocket: client });
-    };
-
-    // the first person to enter a room decides if it has a password
-    let cfg = await this.ctx.storage.get("cfg");
-    if (!cfg) {
-      cfg = { ph: pw ? await sha256(room.toLowerCase() + ":" + pw) : "" };
-      await this.ctx.storage.put("cfg", cfg);
-    }
-    if (cfg.ph && (await sha256(room.toLowerCase() + ":" + pw)) !== cfg.ph) return fail("wrong-password");
-    if (await this.isBanned(name)) return fail("banned");
-
-    // same account connecting again to this room -> older window is replaced
-    let existed = false;
-    for (const ws of this.ctx.getWebSockets()) {
-      const a = ws.deserializeAttachment();
-      if (a && !a.gone && a.name.toLowerCase() === name.toLowerCase() && ws.readyState === 1) {
-        existed = true;
-        a.gone = true;
-        ws.serializeAttachment(a);
-        try { ws.send(JSON.stringify({ t: "err", e: "replaced" })); ws.close(1000, "replaced"); } catch (e) {}
-      }
-    }
-
-    this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ name });
-
-    const hist = await this.ctx.storage.list({ prefix: "m:", reverse: true, limit: 100 });
-    const h = [...hist.values()].reverse();
-    const u = this.users();
-    server.send(JSON.stringify({ t: "hello", locked: !!cfg.ph, u, h }));
-    if (!existed) this.broadcast({ t: "join", n: name, u }, server);
-
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  async webSocketMessage(ws, data) {
-    let m;
-    try { m = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)); } catch (e) { return; }
-    const a = ws.deserializeAttachment();
-    if (!a || a.gone || !m) return;
-    const name = a.name;
-
-    if (m.t === "typing") { this.broadcast({ t: "typing", n: name }, ws); return; }
-
-    if (m.t === "msg") {
-      const text = typeof m.x === "string" ? m.x.trim().slice(0, 1000) : "";
-      if (!text) return;
-      if (await this.isBanned(name)) { ws.send(JSON.stringify({ t: "err", e: "banned" })); ws.close(1000, "banned"); return; }
-      const now = Date.now(), key = name.toLowerCase();
-      if (now - (this.last.get(key) || 0) < 600) { ws.send(JSON.stringify({ t: "slow" })); return; }
-      this.last.set(key, now);
-
-      const msg = { t: "msg", id: crypto.randomUUID().replace(/-/g, "").slice(0, 12), n: name, x: text, ts: now };
-      await this.ctx.storage.put(`m:${String(now).padStart(15, "0")}:${msg.id}`, msg);
-      this.broadcast(msg);
-
-      // keep roughly the newest 500 messages
-      const cnt = ((await this.ctx.storage.get("n")) || 0) + 1;
-      await this.ctx.storage.put("n", cnt);
-      if (cnt % 50 === 0) {
-        const keys = [...(await this.ctx.storage.list({ prefix: "m:", reverse: true, limit: 1500 })).keys()].slice(500);
-        for (let i = 0; i < keys.length; i += 100) await this.ctx.storage.delete(keys.slice(i, i + 100));
-      }
-      return;
-    }
-
-    if (m.t === "report") {
-      const f = await this.findMsg(String(m.id || ""));
-      if (!f) return;
-      const reports = (await this.ctx.storage.get("reports")) || [];
-      if (!reports.some((r) => r.msg.id === f[1].id && r.by.toLowerCase() === name.toLowerCase())) {
-        reports.push({ msg: f[1], by: name, ts: Date.now() });
-        await this.ctx.storage.put("reports", reports.slice(-200));
-      }
-      ws.send(JSON.stringify({ t: "reported" }));
-    }
-  }
-
-  async webSocketClose(ws) { this.left(ws); try { ws.close(1000); } catch (e) {} }
-  async webSocketError(ws) { this.left(ws); }
-  left(ws) {
-    const a = ws.deserializeAttachment();
-    if (!a || a.gone) return;
-    this.broadcast({ t: "leave", n: a.name, u: this.users(ws) }, ws);
-  }
-
-  // moderator operations (called by the Worker after it checks MOD_KEY)
-  async mod(req) {
+    const op = new URL(req.url).pathname.slice(1);
     const b = await req.json().catch(() => ({}));
+    const out = (o) => new Response(JSON.stringify(o));
+    if (op === "mod") return this.mod(b);
+
+    const g = await this.gate(b);
+    if (g.e) return out({ ok: true, seq: 0, m: [{ t: "err", e: g.e }] });
+    const st = this.ctx.storage, key = b.name.toLowerCase();
+
+    // ---- poll: "what happened since event N?" ----
+    if (op === "poll") {
+      const since = Math.max(0, parseInt(b.since, 10) || 0);
+      const cur = (await st.get("seq")) || 0;
+      const base = (await st.get("ebase")) || 1;
+      const fresh = since === 0 || since > cur || since + 1 < base;
+      await this.touch(b.name);
+      if (b.ty) this.typing.set(key, { name: b.name, ts: Date.now() });
+
+      const m = [];
+      let seq = since, more = false;
+      if (fresh) {
+        const hist = await st.list({ prefix: "m:", reverse: true, limit: 100 });
+        m.push({ t: "hello", locked: !!g.cfg.ph, u: this.userList(), h: [...hist.values()].reverse() });
+        seq = (await st.get("seq")) || 0;
+      } else {
+        const ev = await st.list({ prefix: "e:", start: "e:" + pad(since + 1), limit: 200 });
+        for (const e of ev.values()) { m.push(e); seq = e.s; }
+        more = ev.size >= 200;
+      }
+      const now = Date.now();
+      for (const [k, t] of this.typing) {
+        if (now - t.ts > 3000) this.typing.delete(k);
+        else if (k !== key) m.push({ t: "typing", n: t.name });
+      }
+      return out({ ok: true, seq, more, m });
+    }
+
+    // ---- send a message ----
+    if (op === "send") {
+      const text = typeof b.x === "string" ? b.x.trim().slice(0, 1000) : "";
+      if (!text) return out({ ok: true, m: [] });
+      const now = Date.now();
+      if (now - (this.last.get(key) || 0) < 600) return out({ ok: true, m: [{ t: "slow" }] });
+      this.last.set(key, now);
+      await this.touch(b.name);
+      this.typing.delete(key);
+
+      const msg = { t: "msg", id: crypto.randomUUID().replace(/-/g, "").slice(0, 12), n: b.name, x: text, ts: now };
+      await st.put(`m:${String(now).padStart(15, "0")}:${msg.id}`, msg);
+      await this.emit(msg);
+
+      const cnt = ((await st.get("n")) || 0) + 1;
+      await st.put("n", cnt);
+      if (cnt % 50 === 0) {
+        const keys = [...(await st.list({ prefix: "m:", reverse: true, limit: 1500 })).keys()].slice(500);
+        for (let i = 0; i < keys.length; i += 100) await st.delete(keys.slice(i, i + 100));
+      }
+      return out({ ok: true, m: [] });
+    }
+
+    // ---- report a message ----
+    if (op === "report") {
+      const f = await this.findMsg(String(b.id || ""));
+      if (f) {
+        const reports = (await st.get("reports")) || [];
+        if (!reports.some((r) => r.msg.id === f[1].id && r.by.toLowerCase() === key)) {
+          reports.push({ msg: f[1], by: b.name, ts: Date.now() });
+          await st.put("reports", reports.slice(-200));
+        }
+      }
+      return out({ ok: true, m: [{ t: "reported" }] });
+    }
+
+    // ---- leave the room ----
+    if (op === "leave") {
+      if (this.pres.delete(key)) {
+        this.typing.delete(key);
+        await this.emit({ t: "leave", n: b.name, u: this.userList() });
+      }
+      return out({ ok: true, m: [] });
+    }
+
+    return out({ ok: false });
+  }
+
+  // moderator operations (the Worker has already checked MOD_KEY)
+  async mod(b) {
     const st = this.ctx.storage;
     const out = async () =>
       new Response(JSON.stringify({ ok: true, reports: (await st.get("reports")) || [], banned: (await st.get("banned")) || [] }));
@@ -327,7 +361,7 @@ export class Room extends DurableObject {
       case "del": {
         const f = await this.findMsg(String(b.id || ""));
         if (f) await st.delete(f[0]);
-        this.broadcast({ t: "del", id: String(b.id || "") });
+        await this.emit({ t: "del", id: String(b.id || "") });
         break;
       }
       case "ban": {
@@ -335,11 +369,10 @@ export class Room extends DurableObject {
         const banned = (await st.get("banned")) || [];
         if (!banned.some((n) => n.toLowerCase() === name.toLowerCase())) banned.push(name);
         await st.put("banned", banned);
-        for (const ws of this.ctx.getWebSockets()) {
-          const a = ws.deserializeAttachment();
-          if (a && a.name.toLowerCase() === name.toLowerCase() && ws.readyState === 1) {
-            try { ws.send(JSON.stringify({ t: "err", e: "banned" })); ws.close(1000, "banned"); } catch (e) {}
-          }
+        const k = name.toLowerCase();
+        if (this.pres.delete(k)) {
+          this.typing.delete(k);
+          await this.emit({ t: "leave", n: name, u: this.userList() });
         }
         break;
       }
@@ -351,7 +384,7 @@ export class Room extends DurableObject {
         const keys = [...(await st.list({ prefix: "m:" })).keys()];
         for (let i = 0; i < keys.length; i += 100) await st.delete(keys.slice(i, i + 100));
         await st.put("reports", []);
-        this.broadcast({ t: "wipe" });
+        await this.emit({ t: "wipe" });
         break;
       }
       default: return new Response(JSON.stringify({ ok: false, error: "Unknown action." }));
