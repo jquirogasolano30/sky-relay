@@ -110,7 +110,7 @@ button,input,textarea{font:inherit;color:inherit}button{cursor:pointer;border:0;
 <script>
 'use strict';
 // Paste your Ping server address between the quotes to build it into this file (or leave it empty and type it in the app).
-const PING_SERVER = location.origin;
+const PING_SERVER = 'https://sky-relay.YOURNAME.workers.dev';
 
 const $ = id => document.getElementById(id);
 const LS = 'ping.v1', NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} _.\-]{1,19}$/u, ROOM_RE = /^[A-Za-z0-9_\-]{3,32}$/, MAX_ROOMS = 8;
